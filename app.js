@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.2.2';
+const APP_VERSION = '2.2.3';
 const PIN_ROUNDS_DEFAULT = 100;
 const ICON_SRC = (typeof window !== 'undefined' && window.SM_ICON) || 'icons/icon-192.png';
 const AUTO_SYNC_MS = 120000;   // push + pull every 2 minutes while the app is open
@@ -6409,5 +6409,367 @@ function admPSearch(n, all) {
     ${S.ui.admPQ ? `<span class="muted small">${n} of ${all}</span>` : ''}</div>`;
 }
 document.addEventListener('input', (e) => { const el = e.target; if (el.dataset && el.dataset.input === 'admp-q') { S.ui.admPQ = el.value; render(); } });
+
+
+/* =====================================================================
+ * v2.2.3 — Admin → Products → Import from Excel (or CSV)
+ * Reads .xlsx / .csv on the phone or laptop (no add-ons), matches the columns, shows a preview, then sends
+ * the rows in batches to importProducts. Opening stock becomes stock movements on the server.
+ * ===================================================================== */
+
+Object.assign(ICONS, {
+  upload: '<path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
+  download: '<path d="M12 4v12M7 11l5 5 5-5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
+  file: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5M8 13h8M8 17h6"/>'
+});
+
+/* ---------- reading the file ---------- */
+async function unzipEntries(buf) {
+  const dv = new DataView(buf);
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 70000); i--) { if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; } }
+  if (eocd < 0) throw new Error('This file is not an Excel (.xlsx) file');
+  const n = dv.getUint16(eocd + 10, true);
+  let off = dv.getUint32(eocd + 16, true);
+  const out = {};
+  const dec = new TextDecoder();
+  for (let k = 0; k < n; k++) {
+    if (dv.getUint32(off, true) !== 0x02014b50) break;
+    const method = dv.getUint16(off + 10, true);
+    const csize = dv.getUint32(off + 20, true);
+    const nlen = dv.getUint16(off + 28, true), xlen = dv.getUint16(off + 30, true), clen = dv.getUint16(off + 32, true);
+    const loc = dv.getUint32(off + 42, true);
+    const name = dec.decode(new Uint8Array(buf, off + 46, nlen));
+    out[name] = { method, csize, loc };
+    off += 46 + nlen + xlen + clen;
+  }
+  out._read = async (name) => {
+    const e = out[name] || out[Object.keys(out).find((x) => x.toLowerCase() === String(name).toLowerCase())];
+    if (!e) return null;
+    const start = e.loc + 30 + dv.getUint16(e.loc + 26, true) + dv.getUint16(e.loc + 28, true);
+    const data = new Uint8Array(buf, start, e.csize);
+    if (e.method === 0) return dec.decode(data);
+    if (e.method !== 8) throw new Error('This Excel file is packed in a way the app cannot read — save it again as .xlsx or CSV');
+    if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot open Excel files — update Chrome, or save the file as CSV');
+    const ds = new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')));
+    return await ds.text();
+  };
+  return out;
+}
+const xmlDoc = (s) => new DOMParser().parseFromString(s, 'application/xml');
+const tagsNS = (el, name) => Array.from(el.getElementsByTagNameNS('*', name));
+function colIndex(ref) { const m = /^([A-Z]+)/.exec(ref || ''); if (!m) return -1; let n = 0; for (const ch of m[1]) n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; }
+function colLetter(i) { let s = ''; i += 1; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }
+function cellNum(v) { const x = Number(v); if (!isFinite(x)) return String(v); return String(Math.round(x * 1e6) / 1e6); }
+async function readXlsx(buf) {
+  const z = await unzipEntries(buf);
+  const wb = await z._read('xl/workbook.xml');
+  if (!wb) throw new Error('This file is not an Excel (.xlsx) file');
+  const rels = xmlDoc((await z._read('xl/_rels/workbook.xml.rels')) || '<x/>');
+  const target = {};
+  tagsNS(rels, 'Relationship').forEach((r) => { target[r.getAttribute('Id')] = r.getAttribute('Target'); });
+  const ssx = await z._read('xl/sharedStrings.xml');
+  const shared = ssx ? tagsNS(xmlDoc(ssx), 'si').map((si) => tagsNS(si, 't').map((t) => t.textContent).join('')) : [];
+  const sheets = [];
+  for (const sh of tagsNS(xmlDoc(wb), 'sheet')) {
+    const rid = sh.getAttribute('r:id') || sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+    let t = target[rid] || '';
+    t = t.replace(/^\//, '');
+    const path = t.startsWith('xl/') ? t : 'xl/' + t;
+    const sx = await z._read(path);
+    if (!sx) continue;
+    const rows = [];
+    tagsNS(xmlDoc(sx), 'row').forEach((row) => {
+      const ri = Number(row.getAttribute('r')) - 1;
+      const arr = [];
+      let auto = 0;
+      tagsNS(row, 'c').forEach((c) => {
+        const ci = c.getAttribute('r') ? colIndex(c.getAttribute('r')) : auto;
+        auto = ci + 1;
+        const t2 = c.getAttribute('t');
+        const v = tagsNS(c, 'v')[0];
+        let val = '';
+        if (t2 === 's') val = shared[Number(v && v.textContent)] || '';
+        else if (t2 === 'inlineStr') val = tagsNS(c, 't').map((x) => x.textContent).join('');
+        else if (t2 === 'b') val = v && v.textContent === '1' ? 'TRUE' : 'FALSE';
+        else if (t2 === 'str' || t2 === 'e') val = v ? v.textContent : '';
+        else val = v ? cellNum(v.textContent) : '';
+        arr[ci] = String(val).trim();
+      });
+      rows[ri >= 0 ? ri : rows.length] = Array.from(arr, (x) => x || '');
+    });
+    sheets.push({ name: sh.getAttribute('name') || 'Sheet', rows: Array.from(rows, (r) => r || []) });
+  }
+  if (!sheets.length) throw new Error('No sheets found in this file');
+  return sheets;
+}
+function readCsv(text) {
+  text = String(text).replace(/^\ufeff/, '');
+  const first = text.split(/\r?\n/)[0] || '';
+  const cnt = (ch) => first.split(ch).length - 1;
+  const delim = [',', ';', '\t'].sort((a, b) => cnt(b) - cnt(a))[0];
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; continue; }
+    if (ch === '"') q = true;
+    else if (ch === delim) { row.push(cell.trim()); cell = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell.trim()); rows.push(row); row = []; cell = ''; }
+    else cell += ch;
+  }
+  if (cell || row.length) { row.push(cell.trim()); rows.push(row); }
+  return [{ name: 'CSV', rows }];
+}
+async function readTableFile(file) {
+  const nm = (file.name || '').toLowerCase();
+  if (/\.xls$/.test(nm)) throw new Error('Old Excel files (.xls) cannot be read. In Excel: File → Save As → "Excel Workbook (.xlsx)" or "CSV", then choose that file.');
+  if (/\.(csv|txt|tsv)$/.test(nm) || /text\//.test(file.type)) return readCsv(await file.text());
+  return readXlsx(await file.arrayBuffer());
+}
+
+/* ---------- matching the columns ---------- */
+const IMP_FIELDS = [
+  ['name', 'Product name', true, ['name', 'product', 'productname', 'item', 'itemname', 'description', 'drug', 'drugname', 'medicine', 'article', 'goods', 'particulars']],
+  ['sellingPrice', 'Selling price', true, ['sellingprice', 'price', 'unitprice', 'retailprice', 'saleprice', 'sellprice', 'selling', 'retail', 'sp', 'amount', 'rate']],
+  ['category', 'Category', false, ['category', 'categories', 'group', 'type', 'department', 'class', 'section']],
+  ['unit', 'Sold by (unit)', false, ['unit', 'units', 'uom', 'soldby', 'measure', 'pack', 'packsize']],
+  ['costPrice', 'Cost price', false, ['costprice', 'cost', 'buyingprice', 'purchaseprice', 'cp', 'unitcost', 'buying']],
+  ['currency', 'Currency', false, ['currency', 'cur', 'curr']],
+  ['qty', 'Opening stock (quantity)', false, ['qty', 'quantity', 'stock', 'openingstock', 'instock', 'onhand', 'qtyinstock', 'balance', 'count']],
+  ['reorderLevel', 'Low-stock level', false, ['reorderlevel', 'reorder', 'minstock', 'minimum', 'lowstock', 'min']],
+  ['sku', 'Product code', false, ['code', 'sku', 'itemcode', 'productcode', 'ref', 'reference', 'id']],
+  ['barcode', 'Barcode', false, ['barcode', 'ean', 'upc']],
+  ['colour', 'Colour', false, ['colour', 'color']],
+  ['size', 'Size', false, ['size', 'sizes']],
+  ['description', 'Description', false, ['details', 'notes', 'note', 'remarks', 'longdescription', 'productdescription']]
+];
+const normHead = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+function guessHeaderRow(rows) {
+  let best = 0, bestScore = -1;
+  for (let i = 0; i < Math.min(rows.length, 12); i++) {
+    const r = rows[i] || [];
+    const text = r.filter((c) => c && isNaN(Number(String(c).replace(/[,$\s]/g, ''))));
+    const known = r.filter((c) => IMP_FIELDS.some((f) => f[3].indexOf(normHead(c)) >= 0)).length;
+    const score = known * 5 + text.length;
+    if (score > bestScore) { bestScore = score; best = i; }
+  }
+  return best;
+}
+function guessMap(head) {
+  const map = {}; const used = {};
+  IMP_FIELDS.forEach((f) => {
+    let hit = -1;
+    head.forEach((h, i) => { if (hit < 0 && !used[i] && f[3].indexOf(normHead(h)) >= 0) hit = i; });
+    if (hit < 0) head.forEach((h, i) => { const n = normHead(h); if (hit < 0 && !used[i] && n && f[3].some((w) => w.length > 3 && n.indexOf(w) >= 0)) hit = i; });
+    if (hit >= 0) { map[f[0]] = hit; used[hit] = true; }
+  });
+  // "description" is often the product name when there is no other name column
+  if (map.name === undefined && map.description !== undefined) { map.name = map.description; delete map.description; }
+  return map;
+}
+/** "L$ 1,250.00" → {n: 1250, cur: 'LRD'}; "" → {n: null} */
+function parseMoney(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return { n: null, cur: '' };
+  const up = s.toUpperCase();
+  let cur = '';
+  const sl = (k) => (k ? String(k).toUpperCase() : '');
+  if (/L\$|\bLD\b|LRD|LIB/.test(up) || (curTwo() && sl(curName('LRD')) && up.indexOf(sl(curName('LRD'))) >= 0)) cur = 'LRD';
+  else if (/US\$|USD|\$/.test(up) || up.indexOf(sl(curName('USD'))) >= 0 || (curSym('USD') && s.indexOf(curSym('USD')) >= 0)) cur = 'USD';
+  let t = s.replace(/[^0-9.,\-]/g, '');
+  if (/,\d{1,2}$/.test(t) && t.indexOf('.') < 0) t = t.replace(',', '.');
+  t = t.replace(/,/g, '');
+  const n = t === '' || t === '-' ? NaN : Number(t);
+  return { n: isFinite(n) ? n : NaN, cur };
+}
+function parseCur(v, def) {
+  const s = String(v || '').trim().toUpperCase();
+  if (!s) return def;
+  if (/^(L\$|LD|LRD|LIB|LIBERIAN|L)/.test(s) || (curTwo() && (s === String(curName('LRD')).toUpperCase() || s === String(curSym('LRD')).toUpperCase()))) return 'LRD';
+  if (/^(US\$|USD|\$|DOLLAR|US)/.test(s) || s === String(curName('USD')).toUpperCase() || s === String(curSym('USD')).toUpperCase()) return 'USD';
+  return 'BAD';
+}
+function impBuild() {
+  const I = S.ui.imp; const sh = I.sheets[I.sheet]; const m = I.map;
+  const get = (r, f) => (m[f] === undefined || m[f] === '' ? '' : String(r[m[f]] == null ? '' : r[m[f]]).trim());
+  const existing = {}; const existingSku = {};
+  (S.admin.products || []).forEach((p) => {
+    existing[[p.Name, p.Colour, p.Size].map((x) => String(x || '').trim().toLowerCase()).join('|')] = p;
+    if (String(p.SKU || '').trim()) existingSku[String(p.SKU).trim().toLowerCase()] = p;
+  });
+  const seen = {};
+  const out = [];
+  for (let i = I.headerRow + 1; i < sh.rows.length; i++) {
+    const r = sh.rows[i] || [];
+    if (!r.some((c) => String(c || '').trim())) continue;
+    const name = cleanTxt(get(r, 'name'));
+    const sell = parseMoney(get(r, 'sellingPrice')), cost = parseMoney(get(r, 'costPrice'));
+    const qtyS = get(r, 'qty'), reS = get(r, 'reorderLevel');
+    const qty = qtyS === '' ? 0 : Number(qtyS.replace(/[, ]/g, ''));
+    const re = reS === '' ? '' : Number(reS.replace(/[, ]/g, ''));
+    let currency = m.currency !== undefined && m.currency !== '' ? parseCur(get(r, 'currency'), I.cur) : (sell.cur || cost.cur || I.cur);
+    if (!curTwo() && currency === 'LRD') currency = 'BAD';
+    const row = { row: i + 1, name, category: cleanTxt(get(r, 'category')) || I.defCat || '', unit: cleanTxt(get(r, 'unit')),
+      sellingPrice: sell.n === null ? '' : sell.n, costPrice: cost.n === null ? '' : cost.n, currency, qty, reorderLevel: re,
+      sku: cleanTxt(get(r, 'sku')), barcode: cleanTxt(get(r, 'barcode')), colour: cleanTxt(get(r, 'colour')), size: cleanTxt(get(r, 'size')),
+      description: cleanTxt(get(r, 'description')) };
+    const key = [row.name, row.colour, row.size].map((x) => x.toLowerCase()).join('|');
+    const have = (row.sku && existingSku[row.sku.toLowerCase()]) || existing[key];
+    let problem = '';
+    if (!row.name) problem = 'no product name';
+    else if (currency === 'BAD') problem = 'currency "' + get(r, 'currency') + '" is not ' + curName('USD') + (curTwo() ? ' or ' + curName('LRD') : '');
+    else if (Number.isNaN(sell.n)) problem = 'selling price "' + get(r, 'sellingPrice') + '" is not a number';
+    else if (Number.isNaN(cost.n)) problem = 'cost price "' + get(r, 'costPrice') + '" is not a number';
+    else if (!isFinite(qty) || qty < 0) problem = 'stock "' + qtyS + '" is not a number';
+    else if (re !== '' && (!isFinite(re) || re < 0)) problem = 'low-stock level "' + reS + '" is not a number';
+    else if (!have && !(sell.n > 0)) problem = 'no selling price';
+    else if (seen[key]) problem = 'same product as row ' + seen[key];
+    if (!problem) seen[key] = row.row;
+    row.status = problem ? 'problem' : have ? 'there' : 'new';
+    row.problem = problem;
+    out.push(row);
+  }
+  return out;
+}
+
+/* ---------- screens ---------- */
+function impTemplateCsv() {
+  const head = ['Name', 'Category', 'Sold by', 'Selling price', 'Cost price', 'Currency', 'Opening stock', 'Low-stock level', 'Code', 'Barcode', 'Colour', 'Size', 'Description'];
+  const ex = [['Paracetamol 500mg tablets', 'Pain relief', 'Card of 10', '0.50', '0.30', curName('USD'), '120', '20', 'PAR500', '', '', '', ''],
+    ['Ankara wax print', 'Fabrics', 'Yard', '4', '2.5', curName('USD'), '40', '10', '', '', 'Blue', '', ''],
+    ['Ankara wax print', 'Fabrics', 'Yard', '4', '2.5', curName('USD'), '25', '10', '', '', 'Red', '', '']];
+  const q = (v) => (/[",\n]/.test(v) ? '"' + String(v).replace(/"/g, '""') + '"' : v);
+  return '\ufeff' + [head].concat(ex).map((r) => r.map(q).join(',')).join('\r\n') + '\r\n';
+}
+function impModal() {
+  const I = S.ui.imp || {};
+  const head = `<div class="modal-head"><h2>Import ${esc(lc(L('products')))}</h2><button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>`;
+  if (I.step === 'busy') {
+    return head + `<div class="imp-busy"><div class="imp-bar"><span style="width:${Math.round(100 * I.done / Math.max(1, I.total))}%"></span></div>
+      <p class="center">Importing ${I.done} of ${I.total}… Keep this screen open.</p></div>`;
+  }
+  if (I.step === 'done') {
+    const R = I.result;
+    return head + `<div class="imp-done"><div class="imp-big">${icon('check')} ${R.created} new ${esc(lc(L('products')))}</div>
+      <ul class="imp-list">${R.updated ? `<li>${R.updated} already there, updated</li>` : ''}${R.unchanged ? `<li>${R.unchanged} already there, left as they were</li>` : ''}
+      ${R.stockLines ? `<li>Opening stock added for ${R.stockLines} in ${esc(storeName(I.storeId))}</li>` : ''}
+      ${R.categoriesAdded.length ? `<li>New categories: ${esc(R.categoriesAdded.join(', '))}</li>` : ''}
+      ${R.skipped.length ? `<li class="bad-t">${R.skipped.length} not imported (below)</li>` : ''}</ul>
+      ${R.skipped.length ? `<div class="imp-prob">${R.skipped.slice(0, 40).map((x) => `<div>Row ${x.row}${x.name ? ' · ' + esc(x.name) : ''}: ${esc(x.reason)}</div>`).join('')}${R.skipped.length > 40 ? `<div>… and ${R.skipped.length - 40} more</div>` : ''}</div>` : ''}
+      <p class="muted small">Phones get the new ${esc(lc(L('products')))} at their next sync (about 2 minutes). Add photos and online details in Admin → ${esc(L('products'))} → Edit.</p>
+      <button class="btn primary block" data-act="close">Done</button></div>`;
+  }
+  if (!I.sheets) {
+    return head + `<p>Bring in a whole list at once from <b>Excel (.xlsx)</b> or <b>CSV</b>. One row per ${esc(lc(L('product')))}; the first row holds the column names. Colours or sizes of one ${esc(lc(L('product')))}: one row each, with the same name.</p>
+      <label class="imp-drop"><input type="file" accept=".xlsx,.csv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" data-input="imp-file" hidden>
+        ${icon('upload')}<b>Choose the Excel or CSV file</b><span class="muted small">Nothing is saved until you check the preview</span></label>
+      ${I.err ? `<div class="ask-warn">${icon('alert', 'sm')} <span>${esc(I.err)}</span></div>` : ''}
+      <button class="btn ghost block" data-act="imp-template">${icon('download', 'sm')} Download an example file (CSV)</button>`;
+  }
+  const sh = I.sheets[I.sheet];
+  const hdr = sh.rows[I.headerRow] || [];
+  const ncol = Math.max(hdr.length, ...sh.rows.slice(I.headerRow, I.headerRow + 30).map((r) => (r || []).length));
+  const colOpts = (sel) => `<option value="">— not in the file —</option>` + Array.from({ length: ncol }, (_, i) =>
+    `<option value="${i}" ${String(sel) === String(i) ? 'selected' : ''}>${colLetter(i)}: ${esc(String(hdr[i] || '').slice(0, 30) || '(no name)')}</option>`).join('');
+  const rows = impBuild(); I.rows = rows;
+  const nNew = rows.filter((r) => r.status === 'new').length, nThere = rows.filter((r) => r.status === 'there').length;
+  const probs = rows.filter((r) => r.status === 'problem');
+  const withStock = rows.filter((r) => r.status === 'new' && r.qty > 0).length;
+  const thereStock = rows.filter((r) => r.status === 'there' && r.qty > 0).length;
+  const knownCats = {}; (S.snap.categories || S.admin.categories || []).forEach((c) => { knownCats[String(c.Name || c.name || c).toLowerCase()] = 1; });
+  (S.admin.products || []).forEach((p) => { if (p.Category) knownCats[String(p.Category).toLowerCase()] = 1; });
+  const newCats = Array.from(new Set(rows.filter((r) => r.status !== 'problem' && r.category && !knownCats[r.category.toLowerCase()]).map((r) => r.category)));
+  const stores = (S.snap.stores || []).filter((s) => s.Status === 'ACTIVE' && s.StoreID !== 'HQ');
+  if (!I.storeId) I.storeId = (store().StoreID !== 'HQ' ? store().StoreID : (stores.find((s) => s.Type === 'SHOP') || stores[0] || {}).StoreID) || '';
+  const miss = IMP_FIELDS.filter((f) => f[2] && (I.map[f[0]] === undefined || I.map[f[0]] === ''));
+  const prev = rows.filter((r) => r.status !== 'problem').slice(0, 6);
+  return head + `<div class="imp-file">${icon('file', 'sm')} <b>${esc(I.fileName)}</b> · ${rows.length} rows <button class="btn ghost sm" data-act="imp-again">Another file</button></div>
+    ${I.sheets.length > 1 ? `<div class="field"><label>Sheet</label><select data-input="imp-sheet" data-nofilter>${I.sheets.map((s, i) => `<option value="${i}" ${i === I.sheet ? 'selected' : ''}>${esc(s.name)} (${s.rows.length} rows)</option>`).join('')}</select></div>` : ''}
+    <div class="field"><label>The column names are on row</label><select data-input="imp-head" data-nofilter>${sh.rows.slice(0, 12).map((r, i) => `<option value="${i}" ${i === I.headerRow ? 'selected' : ''}>${i + 1}: ${esc((r || []).filter(Boolean).slice(0, 4).join(' · ').slice(0, 60) || '(empty)')}</option>`).join('')}</select></div>
+    <h3 class="imp-h">Which column is which?</h3>
+    <div class="imp-map">${IMP_FIELDS.map((f) => `<label class="imp-m"><span>${esc(f[1])}${f[2] ? ' *' : ''}</span><select data-input="imp-map" data-f="${f[0]}" data-nofilter>${colOpts(I.map[f[0]])}</select></label>`).join('')}</div>
+    ${I.map.currency === undefined || I.map.currency === '' ? `<div class="field"><label>Prices without a currency are in</label><select data-input="imp-cur" data-nofilter>${curOptions(I.cur)}</select></div>` : ''}
+    ${I.map.category === undefined || I.map.category === '' ? `<div class="field"><label>Category for all of them (optional)</label><input type="text" data-input="imp-defcat" value="${esc(I.defCat || '')}" placeholder="e.g. Medicines" autocomplete="off"></div>` : ''}
+    ${miss.length ? `<div class="ask-warn">${icon('alert', 'sm')} <span>Choose the column for: <b>${miss.map((f) => esc(f[1])).join(', ')}</b></span></div>` : `
+    <h3 class="imp-h">Check before importing</h3>
+    <div class="imp-sum"><span class="ok-t"><b>${nNew}</b> new</span><span><b>${nThere}</b> already there</span><span class="${probs.length ? 'bad-t' : ''}"><b>${probs.length}</b> with a problem</span></div>
+    ${prev.length ? `<div class="table-wrap"><table class="imp-prev"><thead><tr><th>Row</th><th>${esc(L('product'))}</th><th>Category</th><th class="right">Price</th>${I.map.qty !== undefined && I.map.qty !== '' ? '<th class="right">Stock</th>' : ''}<th></th></tr></thead><tbody>
+      ${prev.map((r) => `<tr><td>${r.row}</td><td>${esc(r.name)}${r.colour || r.size ? ` <span class="badge info">${esc([r.colour, r.size].filter(Boolean).join(' / '))}</span>` : ''}</td><td>${esc(r.category)}</td><td class="right">${r.sellingPrice === '' ? '—' : fmtCur(r.sellingPrice, r.currency)}</td>${I.map.qty !== undefined && I.map.qty !== '' ? `<td class="right">${r.qty || ''}</td>` : ''}<td>${r.status === 'there' ? '<span class="badge">there</span>' : '<span class="badge ok">new</span>'}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    ${probs.length ? `<details class="imp-prob"><summary>${probs.length} row(s) will be left out — see why</summary>${probs.slice(0, 60).map((r) => `<div>Row ${r.row}${r.name ? ' · ' + esc(r.name) : ''}: ${esc(r.problem)}</div>`).join('')}</details>` : ''}
+    ${newCats.length ? `<p class="muted small">New categories will be added: ${esc(newCats.slice(0, 12).join(', '))}${newCats.length > 12 ? ' …' : ''}</p>` : ''}
+    ${withStock ? `<div class="field"><label>Opening stock for ${withStock} new ${esc(lc(L('products')))} goes into</label><select data-input="imp-store" data-nofilter>${stores.map((s) => `<option value="${esc(s.StoreID)}" ${s.StoreID === I.storeId ? 'selected' : ''}>${esc(s.Name)} (${esc(s.StoreID)})</option>`).join('')}</select></div>` : ''}
+    ${thereStock ? `<p class="muted small">Stock in the file for ${esc(lc(L('products')))} already there is not added — use Stock → Count the shelf for those.</p>` : ''}
+    ${nThere ? `<label class="check"><input type="checkbox" data-input="imp-upd" ${I.update ? 'checked' : ''}> Update price, cost, category and unit of the ${nThere} already there</label>` : ''}
+    <label class="check"><input type="checkbox" data-input="imp-online" ${I.online !== false ? 'checked' : ''}> Show the new ones in the online shop</label>
+    <button class="btn primary block" data-act="imp-go" ${nNew + (I.update ? nThere : 0) ? '' : 'disabled'}>${icon('check', 'sm')} Import ${nNew} new${I.update && nThere ? ' + update ' + nThere : ''}</button>`}`;
+}
+Object.assign(ACT, {
+  'imp-open': () => { S.ui.imp = { step: 'file', cur: 'USD', update: false, online: true, ref: 'imp' + Date.now().toString(36) }; showModal(impModal); },
+  'imp-again': () => { const I = S.ui.imp; S.ui.imp = { step: 'file', cur: I.cur, update: false, online: I.online, ref: 'imp' + Date.now().toString(36) }; refreshModal(); },
+  'imp-template': () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([impTemplateCsv()], { type: 'text/csv' }));
+    a.download = 'products-example.csv'; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  },
+  'imp-go': async () => {
+    const I = S.ui.imp;
+    const send = (I.rows || []).filter((r) => r.status === 'new' || (I.update && r.status === 'there'));
+    if (!send.length) return;
+    const R = { created: 0, updated: 0, unchanged: 0, stockLines: 0, categoriesAdded: [], skipped: (I.rows || []).filter((r) => r.status === 'problem').map((r) => ({ row: r.row, name: r.name, reason: r.problem })) };
+    I.step = 'busy'; I.done = 0; I.total = send.length; refreshModal();
+    const BATCH = 150;
+    try {
+      for (let b = 0; b * BATCH < send.length; b++) {
+        const part = send.slice(b * BATCH, (b + 1) * BATCH).map((r) => ({ row: r.row, name: r.name, category: r.category, unit: r.unit, sellingPrice: r.sellingPrice,
+          costPrice: r.costPrice, currency: r.currency, qty: r.status === 'new' ? r.qty : 0, reorderLevel: r.reorderLevel, sku: r.sku, barcode: r.barcode,
+          colour: r.colour, size: r.size, description: r.description }));
+        const res = await adminCall('importProducts', { rows: part, storeId: I.storeId, updateExisting: !!I.update, showOnline: I.online !== false, clientRef: I.ref + '-' + b });
+        R.created += res.created; R.updated += res.updated; R.unchanged += res.unchanged; R.stockLines += res.stockLines;
+        res.categoriesAdded.forEach((c) => { if (R.categoriesAdded.indexOf(c) < 0) R.categoriesAdded.push(c); });
+        R.skipped = R.skipped.concat(res.skipped || []);
+        I.done = Math.min(send.length, (b + 1) * BATCH); refreshModal();
+      }
+      R.skipped.sort((a, b) => a.row - b.row);
+      I.result = R; I.step = 'done'; refreshModal();
+      try { await loadAdmin(); } catch (e) { /* the list refreshes on the next visit */ }
+      try { sync(false); } catch (e) { /* phones sync by themselves */ }
+      render();
+    } catch (e) {
+      I.step = 'preview'; refreshModal();
+      toast('Import stopped: ' + e.message + (I.done ? ' — ' + I.done + ' were already imported; importing the same file again skips them.' : ''), 'bad');
+    }
+  }
+});
+document.addEventListener('change', async (e) => {
+  const el = e.target; const k = el.dataset && el.dataset.input;
+  if (!k || k.indexOf('imp-') !== 0) return;
+  const I = S.ui.imp; if (!I) return;
+  if (k === 'imp-file') {
+    const f = el.files && el.files[0]; if (!f) return;
+    try {
+      const sheets = await readTableFile(f);
+      const si = Math.max(0, sheets.findIndex((s) => s.rows.filter((r) => r && r.some(Boolean)).length > 1));
+      I.sheets = sheets; I.sheet = si; I.fileName = f.name; I.err = '';
+      I.headerRow = guessHeaderRow(sheets[si].rows); I.map = guessMap(sheets[si].rows[I.headerRow] || []);
+      I.step = 'preview';
+    } catch (err) { I.err = err.message; }
+    refreshModal(); return;
+  }
+  if (k === 'imp-sheet') { I.sheet = +el.value; I.headerRow = guessHeaderRow(I.sheets[I.sheet].rows); I.map = guessMap(I.sheets[I.sheet].rows[I.headerRow] || []); }
+  else if (k === 'imp-head') { I.headerRow = +el.value; I.map = guessMap(I.sheets[I.sheet].rows[I.headerRow] || []); }
+  else if (k === 'imp-map') { if (el.value === '') delete I.map[el.dataset.f]; else I.map[el.dataset.f] = +el.value; }
+  else if (k === 'imp-cur') I.cur = el.value;
+  else if (k === 'imp-defcat') I.defCat = el.value.trim();
+  else if (k === 'imp-store') I.storeId = el.value;
+  else if (k === 'imp-upd') I.update = el.checked;
+  else if (k === 'imp-online') I.online = el.checked;
+  refreshModal();
+});
+/* the button on Admin → Products */
+const _admPSearch222 = admPSearch;
+admPSearch = function (n, all) {
+  const btn = can('PRODUCT_MANAGE') ? `<button class="btn" data-act="imp-open">${icon('upload', 'sm')} Import from Excel</button>` : '';
+  return _admPSearch222(n, all).replace(/<\/div>$/, btn + '</div>');
+};
 
 boot();

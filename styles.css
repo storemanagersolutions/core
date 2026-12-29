@@ -1037,3 +1037,22 @@ tr.in-grp td:first-child .swatch, tr.in-grp td .swatch { width: 14px; height: 14
   background: var(--surface); color: var(--text); }
 .sel-filter.none { border-color: var(--bad); background: var(--bad-soft); }
 .pick-diag { background: var(--warn-soft); border-radius: 8px; padding: .4rem .6rem; }
+
+/* v2.2.3: import products */
+.imp-drop { display: flex; flex-direction: column; align-items: center; gap: .35rem; padding: 1.4rem 1rem; margin: .8rem 0; border: 2px dashed var(--line-strong); border-radius: 14px; cursor: pointer; text-align: center; }
+.imp-drop svg { width: 30px; height: 30px; color: var(--brand); }
+.imp-file { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; margin-bottom: .6rem; }
+.imp-h { font-size: 1rem; margin: 1rem 0 .5rem; }
+.imp-map { display: grid; grid-template-columns: 1fr; gap: .4rem; }
+@media (min-width: 640px) { .imp-map { grid-template-columns: 1fr 1fr; } }
+.imp-m { display: flex; flex-direction: column; gap: .2rem; font-size: .85rem; font-weight: 600; }
+.imp-m select { font-weight: 400; }
+.imp-sum { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: .6rem; }
+.ok-t { color: var(--ok, #188038); }
+.imp-prev td, .imp-prev th { font-size: .85rem; }
+.imp-prob { margin: .6rem 0; font-size: .85rem; max-height: 220px; overflow: auto; background: var(--bad-soft); border-radius: 10px; padding: .5rem .7rem; }
+.imp-prob summary { cursor: pointer; font-weight: 600; }
+.imp-bar { height: 10px; border-radius: 6px; background: var(--line); overflow: hidden; margin: 1.2rem 0 .6rem; }
+.imp-bar span { display: block; height: 100%; background: var(--brand); transition: width .3s; }
+.imp-big { font-size: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: .4rem; margin: .4rem 0 .6rem; }
+.imp-list { margin: 0 0 .8rem 1.1rem; padding: 0; }
