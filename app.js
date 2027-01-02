@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.2.3';
+const APP_VERSION = '2.2.4';
 const PIN_ROUNDS_DEFAULT = 100;
 const ICON_SRC = (typeof window !== 'undefined' && window.SM_ICON) || 'icons/icon-192.png';
 const AUTO_SYNC_MS = 120000;   // push + pull every 2 minutes while the app is open
@@ -894,7 +894,7 @@ function posGrid() {
     t.cart = t.items.reduce((a, x) => a + (inCart[x.ProductID] || 0), 0);
     const prices = t.items.map((x) => num(x.SellingPrice));
     t.min = Math.min(...prices); t.max = Math.max(...prices);
-    t.multi = t.items.length > 1 || !!t.group || hasPiece(t.items[0]);
+    t.multi = t.items.length > 1 || !!t.group || hasPiece(t.items[0]) || hasPacks(t.items[0]);
     t.sale = t.items.some((x) => num(x.RegularPrice) > num(x.SellingPrice));
   });
   const inStock = tiles.filter((t) => t.qty > 0);
@@ -908,7 +908,7 @@ function posGrid() {
     const img = p.ImageURL ? (/lh3\.googleusercontent\.com\/d\/[\w-]+$/.test(p.ImageURL) ? p.ImageURL + '=w300' : p.ImageURL) : '';
     const out = t.qty <= 0;
     const act = t.multi ? `data-act="pick" ${t.group ? `data-g="${esc(t.group)}"` : `data-id="${esc(p.ProductID)}"`}` : `data-act="add" data-id="${esc(p.ProductID)}"`;
-    const opts = t.group ? optCount(t.items) : hasPiece(p) ? 'piece or yard' : '';
+    const opts = t.group ? optCount(t.items) : hasPiece(p) ? 'piece or yard' : hasPacks(p) ? [p.Unit || 'unit'].concat(packsOf(p).map((k) => k.name)).join(' · ').toLowerCase() : '';
     const price = t.min === t.max ? fmtCur(t.min, p.PriceCurrency) : 'from ' + fmtCur(t.min, p.PriceCurrency);
     return `${out && k === inStock.length && inStock.length ? '<div class="soldout-head">Sold out</div>' : ''}<button class="prod ${out ? 'out' : ''}" ${act} ${out && !allowNeg ? 'disabled' : ''}>
       <span class="thumb" style="--c1:${cc[0]};--c2:${cc[1]}">${img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}<b>${esc(initials(p.Name))}</b>
@@ -969,7 +969,7 @@ function cartPanel() {
     ${S.ui.showCart ? `<button class="sheet-more" data-act="hide-cart">${icon('plus', 'sm')} Add more products</button>` : ''}
     ${S.cart.orderId ? `<div class="order-banner">${icon('bag', 'sm')} <span>Online order <b>${esc(S.cart.orderNo)}</b>${S.cart.orderFee && S.cart.orderFee.fee ? ` · collect delivery fee <b>${fmtCur(S.cart.orderFee.fee, S.cart.orderFee.currency)}</b> too (recorded automatically)` : ''}</span></div>` : ''}
     <div class="cart-lines">${S.cart.lines.length ? S.cart.lines.map((l, i) => `<div class="cart-line">
-        <div><div class="n">${esc(l.name)}</div><div class="muted small">${l.pieceYards ? fmtCur(l.unitPrice * l.pieceYards, l.priceCurrency) + ' / piece · ' + fmtQty(l.qty) + ' yd' : fmtCur(l.unitPrice, l.priceCurrency) + ' / ' + esc(l.unit || 'unit')}</div></div>
+        <div><div class="n">${esc(l.name)}</div><div class="muted small">${l.pieceYards ? fmtCur(l.unitPrice * l.pieceYards, l.priceCurrency) + ' / ' + esc(l.packName || 'piece') + ' · ' + fmtQty(l.qty) + ' ' + esc(l.baseUnit || 'yd') : fmtCur(l.unitPrice, l.priceCurrency) + ' / ' + esc(l.unit || 'unit')}</div></div>
         <div class="right"><b class="num">${fmtCur(l.unitPrice * l.qty, l.priceCurrency)}</b></div>
         <div class="qty"><button data-act="qty" data-i="${i}" data-d="-1" aria-label="less">${icon('minus', 'sm')}</button>
           <input id="qty-${i}" type="number" inputmode="decimal" step="${l.pieceYards ? 1 : l.step}" min="0" value="${l.pieceYards ? r2(l.qty / l.pieceYards) : l.qty}" data-input="qty" data-i="${i}">
@@ -1063,7 +1063,7 @@ function finishSale() {
     receiptNo,
     customerId: S.cart.customerId || undefined,
     items: S.cart.lines.map((l) => Object.assign({ productId: l.productId, qty: l.qty, priceCurrency: l.priceCurrency, unitPrice: l.unitPrice },
-      l.pieceYards ? { pieces: r2(l.qty / l.pieceYards), pieceYards: l.pieceYards } : {})),
+      l.pieceYards ? { pieces: r2(l.qty / l.pieceYards), pieceYards: l.pieceYards, packName: l.packName || undefined } : {})),
     discountUSD: r2(t.disc), discountReason: t.disc ? (S.cart.discountReason || undefined) : undefined,
     creditApprovedBy: co.approvedBy || undefined,
     payments: co.tenders.map((x) => ({ method: x.method, currency: x.currency, amount: x.amount, reference: x.reference || undefined })),
@@ -1442,7 +1442,7 @@ function viewStock() {
   const cats = Array.from(new Set(all.map((p) => p.Category))).sort();
   const tab = (k, label, cls) => `<button class="st-card ${cls} ${f === k ? 'on' : ''}" data-act="stock-f" data-f="${k}"><b>${n[k]}</b><span>${label}</span></button>`;
   const qtyTxt = (x, p) => `${fmtQty(x)} ${esc(p.Unit || '')}`;
-  const pieceTxt = (x, p) => hasPiece(p) && x > 0 ? `<div class="muted small">≈ ${fmtQty(Math.floor(x / num(p.PieceYards)))} full piece${Math.floor(x / num(p.PieceYards)) === 1 ? '' : 's'}</div>` : '';
+  const pieceTxt = (x, p) => hasPacks(p) && x > 0 ? '<div class="muted small">≈ ' + esc(packBreakdown(x, p)) + '</div>' : hasPiece(p) && x > 0 ? `<div class="muted small">≈ ${fmtQty(Math.floor(x / num(p.PieceYards)))} full piece${Math.floor(x / num(p.PieceYards)) === 1 ? '' : 's'}</div>` : '';
   return `<div class="page-head"><div><h2>Stock — ${esc(store().Name)}</h2><div class="sub">What you have, what is running low, and what it is worth</div></div>
       <div class="row" style="flex-wrap:wrap;gap:.4rem">${can('PRODUCT_MANAGE') ? `<button class="btn primary" data-act="np-open">${icon('plus', 'sm')} New ${esc(lc(L('product')))}</button>` : ''}
       ${canIntake ? `<button class="btn" data-act="intake">${icon('box', 'sm')} ${feature('Suppliers') ? 'Receive stock' : 'Add stock'}</button>` : ''}
@@ -2288,6 +2288,8 @@ function userForm(u) {
           <div class="muted small">${u.UserID ? 'Setting a PIN also unlocks a locked user. ' : ''}They choose their own PIN at the next login. Managers: 6–8 digits; staff: 4–8. Not easy ones like 1234.</div></div></div>
       <div class="grid2"><div class="field"><label>Phone</label><input name="phone" type="tel" value="${esc(u.Phone || '')}"></div>
         <div class="field"><label>Status</label><select name="status"><option ${u.Status !== 'INACTIVE' ? 'selected' : ''}>ACTIVE</option><option ${u.Status === 'INACTIVE' ? 'selected' : ''}>INACTIVE</option></select></div></div>
+      <div class="field"><label>Email <span class="muted small">(optional)</span></label><input name="email" type="email" autocapitalize="off" value="${esc(u.Email || '')}">
+        <label class="check" style="margin-top:.4rem"><input type="checkbox" name="sendLogin" ${u.UserID ? '' : 'checked'}> Email the login details to them</label><div class="muted small">Username, app link, a setup code and the PIN typed above (it works once) — for them to keep.</div></div>
       <label>Stores</label><div class="card" style="padding:.5rem .8rem;margin-bottom:.8rem">
         ${allMine ? `<label class="check"><input type="checkbox" name="allStores" ${String(u.StoreIDs) === 'ALL' ? 'checked' : ''}> All stores (including future ones)</label>` : ''}
         ${(S.snap.stores || []).filter((s) => mine.indexOf(s.StoreID) >= 0).map((s) => `<label class="check"><input type="checkbox" name="store" value="${esc(s.StoreID)}" ${userStores.indexOf(s.StoreID) >= 0 ? 'checked' : ''}> ${esc(s.Code + ' ' + s.Name)}</label>`).join('')}</div>
@@ -2413,6 +2415,7 @@ function newProductModal() {
       ${S.ui.npPiece ? `<div class="grid2 np-piece"><div class="field"><label>Yards in a full piece</label><input name="pieceYards" type="number" step="any" min="0" inputmode="decimal" placeholder="6" required></div>
         <div class="field"><label>Price of a full piece</label><input name="piecePrice" type="number" step="any" min="0" inputmode="decimal" required></div></div>
         <p class="muted small" style="margin:-.3rem 0 .6rem">Stock is kept in yards. Selling a full piece takes that many yards off the same stock.</p>` : ''}
+      ${packsEditor({})}
       ${S.ui.npHasVar ? npVariantsBlock() : ''}
       ${stockMode && !S.ui.npHasVar ? `<div class="np-stock"><div class="field" style="margin:0"><label>Quantity in stock now</label><input name="qty" type="number" step="any" min="0" inputmode="decimal" class="bigin" placeholder="0"></div>
           <div class="field" style="margin:0"><label>Warn me when it gets down to</label><input name="reorderLevel" type="number" step="any" min="0" inputmode="decimal" placeholder="e.g. 3"></div></div>
@@ -2537,6 +2540,7 @@ const NP_FORMS = {
       body.pieceYards = num(v('pieceYards')); body.piecePrice = num(v('piecePrice'));
       if (!(body.pieceYards > 0) || !(body.piecePrice > 0)) { toast('Enter the yards in a full piece and its price', 'bad'); return; }
     }
+    if (f.elements['pk-name-0']) { const pk = readPacks(f); if (pk === null) return; body.packs = pk; }
     if (v('costPrice') !== '') body.costPrice = num(v('costPrice'));
     if (feature('OnlineShop')) {
       body.showOnline = ck('showOnline'); body.description = v('description'); body.onlineTag = v('onlineTag');
@@ -3357,7 +3361,7 @@ function saleDoc(r) {
     const p = productById(i.productId) || {};
     sub += toUSDAt(i.unitPrice * i.qty, i.priceCurrency, rt);
     if (num(i.pieces) > 0 && num(i.pieceYards) > 0) {
-      return { desc: (r._names && r._names[k]) || pname(p) + ' — full piece', qty: num(i.pieces), unit: 'piece', price: i.unitPrice * num(i.pieceYards), cur: i.priceCurrency, total: i.unitPrice * i.qty };
+      return { desc: (r._names && r._names[k]) || pname(p) + ' — ' + (i.packName || 'full piece'), qty: num(i.pieces), unit: i.packName ? '' : 'piece', price: i.unitPrice * num(i.pieceYards), cur: i.priceCurrency, total: i.unitPrice * i.qty };
     }
     return { desc: i.name || (r._names && r._names[k]) || pname(p) || i.productId, qty: i.qty, unit: p.Unit || '', price: i.unitPrice, cur: i.priceCurrency, total: i.unitPrice * i.qty };
   });
@@ -4318,6 +4322,7 @@ function productForm(p) {
       <details class="np-more" ${num(p.PieceYards) > 0 ? 'open' : ''}><summary>Sold as a full piece too</summary>
         <div class="grid2"><div class="field"><label>Yards in a full piece <span class="muted small">(empty = not sold by the piece)</span></label><input name="pieceYards" type="number" step="any" min="0" value="${esc(p.PieceYards || '')}"></div>
         <div class="field"><label>Price of a full piece</label><input name="piecePrice" type="number" step="any" min="0" value="${esc(p.PiecePrice || '')}"></div></div></details>
+      ${packsEditor(p)}
       ${shopOn ? `<div class="np-online"><label class="check" style="margin:0"><input type="checkbox" name="showOnline" ${p.ShowOnline === false || String(p.ShowOnline).toUpperCase() === 'FALSE' ? '' : 'checked'}> Show in the online shop</label>
         <div class="field"><label>Description for customers</label><textarea name="description" rows="2">${esc(p.Description || '')}</textarea></div>
         <div class="grid2"><div class="field"><label>Label</label><select name="onlineTag"><option value="">None</option><option value="NEW" ${p.OnlineTag === 'NEW' ? 'selected' : ''}>New</option><option value="FEATURED" ${p.OnlineTag === 'FEATURED' ? 'selected' : ''}>Featured</option></select></div>
@@ -4366,6 +4371,7 @@ async function peSave(f) {
   const body = { productId: id, name: v('name'), category: v('category'), unit, priceCurrency: v('priceCurrency'), sellingPrice: num(v('sellingPrice')),
     sku: v('sku'), barcode: v('barcode'), reorderLevel: num(v('reorderLevel')), status: v('status'),
     pieceYards: v('pieceYards') === '' ? '' : num(v('pieceYards')), piecePrice: v('piecePrice') === '' ? '' : num(v('piecePrice')), applyToGroup: !!p.GroupID };
+  if (f.elements['pk-name-0']) { const pk = readPacks(f); if (pk === null) return; body.packs = pk; }
   if (!(body.sellingPrice > 0)) { toast('Enter the selling price', 'bad'); return; }
   if (f.elements.costPrice && v('costPrice') !== '') body.costPrice = num(v('costPrice'));
   if (f.elements.weightKg) body.weightKg = v('weightKg') === '' ? '' : num(v('weightKg'));
@@ -5301,7 +5307,7 @@ function intakeModal() {
       <div id="lines">${lines.map((l, i) => { const lc0 = lastCost(l.productId); const p = productById(l.productId) || {};
         return `<div class="in-line"><div class="row" style="gap:.4rem">
           <select class="grow" data-input="line" data-i="${i}" data-f="productId" style="min-width:150px">${productOptions(l.productId)}</select>
-          <input type="number" step="any" placeholder="Qty" value="${esc(l.qty)}" data-input="line" data-i="${i}" data-f="qty" style="width:80px">
+          <input type="number" step="any" placeholder="Qty" value="${esc(l.qty)}" data-input="line" data-i="${i}" data-f="qty" style="width:80px">${packSel(l, i, p)}
           <input type="number" step="any" placeholder="Unit cost" value="${esc(l.unitCost)}" data-input="line" data-i="${i}" data-f="unitCost" style="width:100px">
           ${needW ? `<input type="number" step="any" placeholder="kg each" value="${esc(l.weight !== undefined ? l.weight : (p.WeightKg || ''))}" data-input="line" data-i="${i}" data-f="weight" style="width:84px" title="Weight of one unit (kg)">` : ''}
           <button class="btn ghost icon sm" type="button" data-act="line-del" data-i="${i}">${icon('trash', 'sm')}</button></div>
@@ -6612,7 +6618,7 @@ function impBuild() {
     const row = { row: i + 1, name, category: cleanTxt(get(r, 'category')) || I.defCat || '', unit: cleanTxt(get(r, 'unit')),
       sellingPrice: sell.n === null ? '' : sell.n, costPrice: cost.n === null ? '' : cost.n, currency, qty, reorderLevel: re,
       sku: cleanTxt(get(r, 'sku')), barcode: cleanTxt(get(r, 'barcode')), colour: cleanTxt(get(r, 'colour')), size: cleanTxt(get(r, 'size')),
-      description: cleanTxt(get(r, 'description')) };
+      description: cleanTxt(get(r, 'description')), packs: impPacks((k) => get(r, k)) };
     const key = [row.name, row.colour, row.size].map((x) => x.toLowerCase()).join('|');
     const have = (row.sku && existingSku[row.sku.toLowerCase()]) || existing[key];
     let problem = '';
@@ -6722,7 +6728,7 @@ Object.assign(ACT, {
       for (let b = 0; b * BATCH < send.length; b++) {
         const part = send.slice(b * BATCH, (b + 1) * BATCH).map((r) => ({ row: r.row, name: r.name, category: r.category, unit: r.unit, sellingPrice: r.sellingPrice,
           costPrice: r.costPrice, currency: r.currency, qty: r.status === 'new' ? r.qty : 0, reorderLevel: r.reorderLevel, sku: r.sku, barcode: r.barcode,
-          colour: r.colour, size: r.size, description: r.description }));
+          colour: r.colour, size: r.size, description: r.description, packs: r.packs }));
         const res = await adminCall('importProducts', { rows: part, storeId: I.storeId, updateExisting: !!I.update, showOnline: I.online !== false, clientRef: I.ref + '-' + b });
         R.created += res.created; R.updated += res.updated; R.unchanged += res.unchanged; R.stockLines += res.stockLines;
         res.categoriesAdded.forEach((c) => { if (R.categoriesAdded.indexOf(c) < 0) R.categoriesAdded.push(c); });
@@ -6770,6 +6776,308 @@ const _admPSearch222 = admPSearch;
 admPSearch = function (n, all) {
   const btn = can('PRODUCT_MANAGE') ? `<button class="btn" data-act="imp-open">${icon('upload', 'sm')} Import from Excel</button>` : '';
   return _admPSearch222(n, all).replace(/<\/div>$/, btn + '</div>');
+};
+
+/* =====================================================================
+ * v2.2.4 — packs (box, can, strip… with the number inside) and Google sign-in for owners
+ * ===================================================================== */
+
+/* ---------- packs ---------- */
+/** [{ name, size, price }] — price filled in (number inside × unit price) when the owner left it empty. */
+const packsOf = (p) => String((p && p.Packs) || '').split(';').filter(Boolean).map((x) => {
+  const a = x.split('|'); const size = num(a[1]);
+  return { name: a[0], size, price: a[2] === '' || a[2] === undefined ? r2(size * num(p.SellingPrice)) : num(a[2]) };
+}).filter((k) => k.name && k.size > 1);
+const hasPacks = (p) => packsOf(p).length > 0;
+const unitPl = (u, n) => { u = String(u || 'unit'); return n === 1 || /s$/i.test(u) || /\(/.test(u) ? u : u + 's'; };
+/** "Box of 100 tablets" */
+const packLabel = (k, p) => k.name + ' of ' + fmtQty(k.size) + ' ' + unitPl(p && p.Unit, k.size);
+/** 235 tablets with Box 100 and Strip 10 → "2 Box · 3 Strip · 5 tablets" */
+function packBreakdown(q, p) {
+  const ks = packsOf(p).sort((a, b) => b.size - a.size);
+  if (!ks.length || !(q > 0)) return '';
+  let left = q; const out = [];
+  ks.forEach((k) => { const n = Math.floor(left / k.size + 1e-9); if (n > 0) { out.push(n + ' ' + k.name); left = r2(left - n * k.size); } });
+  if (left > 0) out.push(fmtQty(left) + ' ' + unitPl(p.Unit, left));
+  return out.join(' · ');
+}
+
+/* the till: a product with packs opens the chooser (single unit or a pack) */
+pickModal = function () {
+  const items = S.ui.pickG ? groupOf(S.ui.pickG).filter((x) => x.Sells !== false) : [productById(S.ui.pickId)].filter(Boolean);
+  if (!items.length) return '<div class="empty">Product not found</div>';
+  const stock = stockMap();
+  const allowNeg = bool(setting('AllowNegativeStock'));
+  const inCart = (pid, mode) => S.cart.lines.filter((l) => l.productId === pid && (l.mode || 'unit') === mode).reduce((a, l) => a + (l.pieceYards ? l.qty / l.pieceYards : l.qty), 0);
+  const p0 = items.find((x) => x.ImageURL) || items[0];
+  const img = p0.ImageURL ? (/lh3\.googleusercontent\.com\/d\/[\w-]+$/.test(p0.ImageURL) ? p0.ImageURL + '=w300' : p0.ImageURL) : '';
+  items.sort((a, b) => (stock[b.ProductID] > 0) - (stock[a.ProductID] > 0) || optLabel(a).localeCompare(optLabel(b)));
+  const hint = hasPiece(p0) ? 'Sell a <b>full piece</b> or <b>by the ' + esc(p0.Unit || 'yard') + '</b>.' : hasPacks(p0) ? 'Sell one <b>' + esc(p0.Unit || 'unit') + '</b> or a whole <b>' + packsOf(p0).map((k) => esc(k.name.toLowerCase())).join('</b> or <b>') + '</b>.' : '';
+  return `<div class="modal-head"><div class="row" style="gap:.7rem;align-items:center">${img ? `<img class="pick-img" src="${esc(img)}" alt="" referrerpolicy="no-referrer">` : ''}<h2>${esc(p0.Name)}</h2></div><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+    <p class="muted small" style="margin-top:-.4rem">${S.ui.pickG ? 'Tap the ' + optWord(p0).toLowerCase() + ' the customer wants.' : ''} ${hint}</p>
+    <div class="pick-list">${items.map((p) => {
+      const q = stock[p.ProductID] || 0;
+      const out = q <= 0 && !allowNeg;
+      const sw = p.ImageURL ? `<img class="pick-ph" src="${esc(imgSmall(p.ImageURL))}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : colourSwatch(p.Colour);
+      const nUnit = inCart(p.ProductID, 'unit');
+      const unitBtn = `<button class="pick-btn" data-act="pick-add" data-id="${esc(p.ProductID)}" data-m="unit" ${out ? 'disabled' : ''}>
+          <span>${hasPiece(p) ? 'By the ' + esc(p.Unit || 'yard') : hasPacks(p) ? 'One ' + esc(p.Unit || 'unit') : 'Add'}</span><b>${fmtCur(p.SellingPrice, p.PriceCurrency)}</b>${nUnit ? `<i>${fmtQty(nUnit)} in sale</i>` : ''}</button>`;
+      const nPiece = inCart(p.ProductID, 'piece');
+      const pieceBtn = hasPiece(p) ? `<button class="pick-btn piece" data-act="pick-add" data-id="${esc(p.ProductID)}" data-m="piece" ${(q < num(p.PieceYards) && !allowNeg) ? 'disabled' : ''}>
+          <span>Full piece (${fmtQty(p.PieceYards)} ${esc(p.Unit || 'yd')})</span><b>${fmtCur(p.PiecePrice, p.PriceCurrency)}</b>${nPiece ? `<i>${fmtQty(nPiece)} in sale</i>` : ''}</button>` : '';
+      const packBtns = packsOf(p).map((k, j) => { const n = inCart(p.ProductID, 'pack:' + j);
+        return `<button class="pick-btn piece" data-act="pick-add" data-id="${esc(p.ProductID)}" data-m="pack:${j}" ${(q < k.size && !allowNeg) ? 'disabled' : ''}>
+          <span>${esc(packLabel(k, p))}</span><b>${fmtCur(k.price, p.PriceCurrency)}</b>${n ? `<i>${fmtQty(n)} in sale</i>` : ''}</button>`; }).join('');
+      const left = q > 0 ? fmtQty(q) + ' ' + esc(p.Unit || '') + ' left' + (hasPacks(p) ? ' <span class="pk-bd">(' + esc(packBreakdown(q, p)) + ')</span>' : '') : 'Sold out';
+      return `<div class="pick-row ${q <= 0 ? 'out' : ''}">
+        <div class="pick-name">${sw}<span><b>${esc(optLabel(p) || p.Name)}</b><div class="muted small">${left}</div></span></div>
+        <div class="pick-btns">${pieceBtn}${packBtns}${unitBtn}</div></div>`;
+    }).join('')}</div>
+    <button class="btn primary block" style="margin-top:.8rem" data-act="close">Done</button>`;
+};
+
+const _addToCart224 = addToCart;
+addToCart = function (pid, mode) {
+  const m = /^pack:(\d+)$/.exec(mode || '');
+  const p = productById(pid);
+  if (!m || !p) return _addToCart224(pid, mode);
+  const k = packsOf(p)[+m[1]];
+  if (!k) return _addToCart224(pid, 'unit');
+  const stock = stockMap()[pid] || 0;
+  const already = S.cart.lines.filter((l) => l.productId === pid).reduce((a, l) => a + l.qty, 0);
+  const want = already + k.size;
+  if (want > stock && !bool(setting('AllowNegativeStock'))) {
+    toast(stock > 0 ? 'Only ' + fmtQty(stock) + ' ' + (p.Unit || '') + ' of ' + pname(p) + ' in stock (' + packBreakdown(stock, p) + ')' : pname(p) + ' is sold out', 'bad'); return false;
+  }
+  if (want > stock) toast('Stock shows ' + fmtQty(Math.max(0, stock)) + ' — the sale will be marked for the owner to check', 'bad');
+  const ex = S.cart.lines.find((l) => l.productId === pid && l.mode === mode);
+  if (ex) ex.qty = r2(ex.qty + k.size);
+  else S.cart.lines.push({ productId: pid, mode, name: pname(p) + ' — ' + packLabel(k, p), packName: packLabel(k, p), unit: k.name.toLowerCase(),
+    baseUnit: p.Unit, pieceYards: k.size, qty: k.size, step: k.size, unitPrice: k.price / k.size, priceCurrency: p.PriceCurrency });
+  render();
+  return true;
+};
+
+/* product forms: up to 3 packs */
+const PACK_NAMES = ['Box', 'Can', 'Strip', 'Card', 'Pack', 'Carton', 'Bottle', 'Dozen', 'Bag', 'Crate', 'Roll'];
+function packsEditor(p) {
+  const ks = String((p && p.Packs) || '').split(';').filter(Boolean).map((x) => x.split('|'));
+  while (ks.length < 3) ks.push(['', '', '']);
+  return `<details class="np-more pk-ed" ${hasPacks(p || {}) ? 'open' : ''}><summary>Sold in packs too (box, can, strip…)</summary>
+    <p class="muted small" style="margin:.2rem 0 .5rem">Stock stays counted in single units (e.g. tablets). Selling one box takes the number inside off the stock. Price left empty = number inside × unit price.</p>
+    ${ks.slice(0, 3).map((k, i) => `<div class="grid3 pk-row"><div class="field"><label>Pack</label><input name="pk-name-${i}" type="text" list="pk-names" maxlength="20" placeholder="${['Box', 'Strip', 'Can'][i]}" value="${esc(k[0] || '')}"></div>
+      <div class="field"><label>How many inside</label><input name="pk-size-${i}" type="number" step="any" min="0" inputmode="decimal" placeholder="${['100', '10', '500'][i]}" value="${esc(k[1] || '')}"></div>
+      <div class="field"><label>Price of one</label><input name="pk-price-${i}" type="number" step="any" min="0" inputmode="decimal" placeholder="auto" value="${esc(k[2] || '')}"></div></div>`).join('')}
+    <datalist id="pk-names">${PACK_NAMES.map((n) => `<option value="${n}">`).join('')}</datalist></details>`;
+}
+/** The packs typed in a product form as "Box|100|30;Strip|10|", or null (after a message) when one is wrong. */
+function readPacks(f) {
+  const out = [];
+  for (let i = 0; i < 3; i++) {
+    const el = (n) => f.elements[n + '-' + i];
+    if (!el('pk-name')) continue;
+    const name = el('pk-name').value.replace(/[|;]/g, ' ').trim(), size = el('pk-size').value.trim(), price = el('pk-price').value.trim();
+    if (!name && !size && !price) continue;
+    if (!name) { toast('Give the pack a name — box, can, strip…', 'bad'); return null; }
+    if (!(num(size) > 1)) { toast('Enter how many are in one ' + name.toLowerCase(), 'bad'); return null; }
+    out.push(name + '|' + num(size) + '|' + (price === '' ? '' : num(price)));
+  }
+  return out.join(';');
+}
+
+/* receiving stock: count in packs, it is saved in single units */
+function packSel(l, i, p) {
+  const ks = packsOf(p);
+  if (!ks.length) return '';
+  return `<select data-input="line" data-i="${i}" data-f="pack" data-nofilter title="Counted in" style="width:auto;max-width:120px">
+    <option value="">${esc(unitPl(p.Unit, 2))}</option>${ks.map((k, j) => `<option value="${j}" ${String(l.pack) === String(j) ? 'selected' : ''}>${esc(k.name)} (${fmtQty(k.size)})</option>`).join('')}</select>`;
+}
+function unpackLine(l) {
+  const k = l.pack !== undefined && l.pack !== '' ? packsOf(productById(l.productId) || {})[+l.pack] : null;
+  if (!k) return Object.assign({}, l, { pack: '' });
+  return Object.assign({}, l, { qty: r2(num(l.qty) * k.size), unitCost: num(l.unitCost) / k.size, pack: '',
+    weight: l.weight !== undefined && l.weight !== '' ? num(l.weight) / k.size : l.weight });
+}
+const _fIntake224 = FORMS.intake;
+FORMS.intake = function (f) {
+  const keep = lines;
+  lines = lines.map(unpackLine);
+  const back = () => { if (modalFn === intakeModal) lines = keep; };
+  let r;
+  try { r = _fIntake224(f); } catch (e) { back(); throw e; }
+  if (r && r.then) return r.then((x) => { back(); return x; }, (e) => { back(); throw e; });
+  back();
+  return r;
+};
+
+/* import from Excel: box / strip / can columns */
+IMP_FIELDS.push(
+  ['boxQty', 'How many in a box', false, ['perbox', 'boxqty', 'qtyperbox', 'inbox', 'boxof', 'boxsize', 'unitsperbox', 'tabletsperbox', 'packsize', 'boxcontent']],
+  ['boxPrice', 'Price of a box', false, ['boxprice', 'priceperbox', 'pricebox', 'perboxprice']],
+  ['stripQty', 'How many in a strip', false, ['perstrip', 'stripqty', 'stripsize', 'tabletsperstrip', 'stripof']],
+  ['stripPrice', 'Price of a strip', false, ['stripprice', 'priceperstrip']],
+  ['canQty', 'How many in a can', false, ['percan', 'canqty', 'cansize', 'tabletspercan', 'canof', 'tin']],
+  ['canPrice', 'Price of a can', false, ['canprice', 'pricepercan']]);
+function impPacks(get) {
+  return [['Box', 'box'], ['Strip', 'strip'], ['Can', 'can']].map(([n, k]) => {
+    const q = Number(String(get(k + 'Qty') || '').replace(/[, ]/g, ''));
+    if (!(q > 1)) return '';
+    const pr = parseMoney(get(k + 'Price') || '');
+    return n + '|' + q + '|' + (pr && pr.n !== null && pr.n !== undefined && pr.n !== '' ? pr.n : '');
+  }).filter(Boolean).join(';');
+}
+
+/* ---------- Google sign-in for owners ---------- */
+const G224 = { clientId: null };
+function loadGsi() {
+  if (window.google && google.accounts && google.accounts.id) return Promise.resolve();
+  if (G224.loading) return G224.loading;
+  G224.loading = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = () => res(); s.onerror = () => { G224.loading = null; rej(new Error('Could not reach Google. Check the internet and try again.')); };
+    document.head.appendChild(s);
+  });
+  return G224.loading;
+}
+/** The Google client ID this business uses ('' = not switched on). */
+async function googleClientId(url) {
+  if (G224.clientId !== null && !url) return G224.clientId;
+  const r = await api('ping', {}, url ? { url } : {});
+  const id = String(r.google || '');
+  if (!url) G224.clientId = id;
+  return id;
+}
+/** Opens Google's own button in a window; resolves with the ID token. */
+function googleToken(clientId, why) {
+  return new Promise(async (resolve, reject) => {
+    try { await loadGsi(); } catch (e) { reject(e); return; }
+    let done = false;
+    G224.cancel = () => { if (!done) { done = true; reject(Object.assign(new Error('Cancelled'), { code: 'CANCEL' })); } };
+    showModal(() => `<div class="modal-head"><h2>Sign in with Google</h2><button class="btn ghost icon" data-act="g-cancel">${icon('x')}</button></div>
+      <p class="muted">${esc(why)}</p><div id="g-btn" class="g-btn"></div>
+      <p class="muted small">Google only tells this app your name and email address. Your PIN is still needed.</p>`);
+    google.accounts.id.initialize({ client_id: clientId, auto_select: false, cancel_on_tap_outside: true,
+      callback: (resp) => { if (done) return; done = true; closeModal(); resolve(resp.credential); } });
+    const el = $('#g-btn');
+    if (el) google.accounts.id.renderButton(el, { theme: 'outline', size: 'large', text: 'continue_with', shape: 'pill', width: 260 });
+  });
+}
+const gFail = (e) => { if (e && e.code !== 'CANCEL') toast(e.message, 'bad'); };
+
+/* device setup: an owner connects a new device without a setup code */
+const _viewDeviceSetup224 = viewDeviceSetup;
+viewDeviceSetup = function () {
+  const h = _viewDeviceSetup224();
+  if (GAS) return h;
+  return h.replace('</form>', `</form><div class="g-owner"><div class="or"><span>or</span></div>
+    <button class="btn block" type="button" data-act="g-reg">${GOOGLE_G} Owner? Connect with Google</button>
+    <p class="muted small center">For owners who linked their Google account (Owner settings). Connects this device to head office.</p></div>`);
+};
+const GOOGLE_G = '<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true" style="vertical-align:-3px"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
+
+ACT['g-cancel'] = () => { closeModal(); if (G224.cancel) G224.cancel(); };
+ACT['g-reg'] = async () => {
+  const f = $('form[data-form=register]');
+  const url = GAS ? 'apps-script' : ((f && f.url && f.url.value.trim()) || '');
+  if (!url) { toast('Enter the server address first', 'bad'); return; }
+  const name = (f && f.name && f.name.value.trim()) || 'Owner device';
+  try {
+    const cid = await googleClientId(url);
+    if (!cid) { toast('Google sign-in is not switched on for this business yet. Use a setup code.', 'bad'); return; }
+    const idToken = await googleToken(cid, 'Sign in with the Google account you linked in Owner settings.');
+    const r = await api('googleRegister', { idToken, deviceName: name }, { url });
+    try { localStorage.setItem(lsKey('sm-url'), url); } catch (e) { /* storage may be blocked */ }
+    S.cfg = { url, deviceId: r.deviceId, deviceKey: r.deviceKey, deviceName: name };
+    await KV.set('cfg', S.cfg);
+    S.snap = await api('pull');
+    await persist.snap();
+    const u = (S.snap.users || []).find((x) => String(x.Username).toLowerCase() === String(r.username || '').toLowerCase());
+    if (u) loginUser = u.UserID;
+    toast('Device connected to head office. Enter your PIN.', 'ok');
+    render();
+  } catch (e) { gFail(e); }
+};
+
+/* login: an owner who forgot the PIN */
+const _viewLogin224 = viewLogin;
+viewLogin = function () {
+  const h = _viewLogin224();
+  const u = (S.snap.users || []).find((x) => x.UserID === loginUser);
+  if (GAS || !u || u.RoleID !== 'OWNER') return h;
+  return h.replace('<div class="auth-foot">', `<div class="g-forgot"><button class="btn ghost sm" data-act="g-pin">${GOOGLE_G} Forgot your PIN? Use Google</button></div><div class="auth-foot">`);
+};
+ACT['g-pin'] = async () => {
+  if (!navigator.onLine) { toast('This needs the internet', 'bad'); return; }
+  try {
+    const cid = await googleClientId();
+    if (!cid) { toast('Google sign-in is not switched on for this business. Ask your Store Manager provider for a PIN reset.', 'bad'); return; }
+    const idToken = await googleToken(cid, 'Sign in with the Google account you linked. You will then choose a new PIN.');
+    const r = await api('googlePinReset', { idToken });
+    const u = (S.snap.users || []).find((x) => String(x.Username).toLowerCase() === String(r.username).toLowerCase());
+    if (u) loginUser = u.UserID;
+    pinEntry = r.tempPin;
+    toast('Google checked. Now choose a new PIN.', 'ok');
+    await doLogin();
+  } catch (e) { gFail(e); }
+};
+
+/* Owner settings → Google sign-in */
+const _adminSettings224 = adminSettings;
+adminSettings = function () {
+  const h = _adminSettings224();
+  if (GAS || !isOwner()) return h;
+  const g = S.ui.gStat;
+  if (!g && !S.ui.gTried && navigator.onLine && S.session.token) {
+    S.ui.gTried = true;
+    adminCall('googleStatus', {}).then((r) => { S.ui.gStat = r; render(); }).catch(() => { S.ui.gStat = { error: true }; });
+  }
+  const body = !g ? '<p class="muted small">Checking…</p>'
+    : g.error ? '<p class="muted small">Could not check. Connect to the internet and open this tab again.</p>'
+    : !g.clientId ? '<p class="muted small">Not switched on for this app yet. Your Store Manager provider switches it on once for all businesses.</p>'
+    : g.email ? `<p>Linked to <b>${esc(g.email)}</b>. On a new or replaced phone, choose <b>Owner? Connect with Google</b>, then enter your PIN. If you forget your PIN, tap <b>Forgot your PIN? Use Google</b> on the login screen.</p>
+        <button class="btn sm" data-act="g-unlink">Unlink</button>`
+    : `<p>Link your Google account so you can connect a new phone and reset a forgotten PIN yourself — no setup code needed. Staff keep using setup codes.</p>
+        <button class="btn primary sm" data-act="g-link">${GOOGLE_G} Link my Google account</button>`;
+  return h + `<div class="card g-card" id="g-card"><h3>${GOOGLE_G} Google sign-in for owners</h3>${body}</div>`;
+};
+ACT['g-link'] = async () => {
+  try {
+    const idToken = await googleToken(S.ui.gStat.clientId, 'Choose the Google account to link to ' + (S.session.user.FullName || 'you') + '.');
+    const r = await adminCall('googleLink', { idToken });
+    S.ui.gStat = Object.assign({}, S.ui.gStat, { email: r.email });
+    toast('Google account linked: ' + r.email, 'ok'); render();
+  } catch (e) { gFail(e); }
+};
+ACT['g-unlink'] = async () => {
+  if (!confirm('Unlink ' + S.ui.gStat.email + '? You will need a setup code to connect a new device.')) return;
+  try { await adminCall('googleUnlink', {}); S.ui.gStat = Object.assign({}, S.ui.gStat, { email: '' }); toast('Unlinked', 'ok'); render(); } catch (e) { gFail(e); }
+};
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  if (el.dataset && el.dataset.input === 'line' && el.dataset.f === 'productId' && lines[+el.dataset.i] && lines[+el.dataset.i].pack) {
+    lines[+el.dataset.i].pack = ''; if (modalFn === intakeModal) refreshModal();
+  }
+});
+
+
+/* ---------- login details by email (user form) ---------- */
+const _fUser224 = FORMS.user;
+FORMS.user = async (f) => {
+  if (!f.email) return _fUser224(f);
+  const email = f.email.value.trim(), send = !!(f.sendLogin && f.sendLogin.checked && email);
+  const body = { fullName: f.fullName.value.trim(), username: f.username.value.trim().toLowerCase(), roleId: f.roleId.value, phone: f.phone.value.trim(), status: f.status.value, email };
+  if (f.dataset.id) body.userId = f.dataset.id;
+  if (f.pin.value) body.pin = f.pin.value;
+  body.storeIds = f.allStores && f.allStores.checked ? 'ALL' : Array.from(f.querySelectorAll('input[name=store]:checked')).map((x) => x.value);
+  body.extraPermissions = Array.from(f.querySelectorAll('input[name=extra]:checked')).map((x) => x.value);
+  if (send) { body.sendLogin = true; if (!GAS) body.appUrl = location.origin + location.pathname; }
+  const btn = f.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
+  try {
+    const r = await adminCall('upsertUser', body);
+    S.admin = await adminCall('adminData', {});
+    closeModal(); toast(r.emailed ? 'User saved — login details emailed to ' + r.emailed : 'User saved', 'ok'); render(); sync(false);
+  } catch (e) { toast(e.message, 'bad'); if (btn) btn.disabled = false; }
 };
 
 boot();

@@ -1056,3 +1056,14 @@ tr.in-grp td:first-child .swatch, tr.in-grp td .swatch { width: 14px; height: 14
 .imp-bar span { display: block; height: 100%; background: var(--brand); transition: width .3s; }
 .imp-big { font-size: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: .4rem; margin: .4rem 0 .6rem; }
 .imp-list { margin: 0 0 .8rem 1.1rem; padding: 0; }
+
+/* v2.2.4: packs, Google sign-in */
+.pk-ed .pk-row{align-items:end;margin-bottom:.2rem}
+.pk-bd{color:var(--muted,#6b7280)}
+.g-owner{padding:0 1.2rem 1.2rem}
+.g-owner .or{display:flex;align-items:center;gap:.6rem;color:var(--muted,#6b7280);font-size:.85rem;margin:.2rem 0 .8rem}
+.g-owner .or:before,.g-owner .or:after{content:"";flex:1;height:1px;background:var(--line,#e5e7eb)}
+.g-forgot{text-align:center;padding:0 1rem .6rem}
+.g-btn{display:flex;justify-content:center;min-height:48px;margin:1rem 0}
+.g-card{margin-top:1rem}
+.g-card h3{display:flex;gap:.5rem;align-items:center}
